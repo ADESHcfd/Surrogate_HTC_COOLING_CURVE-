@@ -1,0 +1,172 @@
+import argparse
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from scipy.interpolate import RBFInterpolator, griddata
+from scipy.spatial import Delaunay
+
+
+def load_table(file_path: Path) -> pd.DataFrame:
+    """Load CSV, TSV/TXT, or Excel file without hardcoding data."""
+    suffix = file_path.suffix.lower()
+    if suffix in {".xlsx", ".xls"}:
+        df = pd.read_excel(file_path)
+    elif suffix in {".tsv", ".txt"}:
+        df = pd.read_csv(file_path, sep="\t")
+    else:
+        # Auto-detect delimiter (tab vs comma) for CSV/text exports
+        with file_path.open("r", encoding="utf-8", errors="replace") as f:
+            first_line = f.readline()
+        sep = "\t" if "\t" in first_line else ","
+        df = pd.read_csv(file_path, sep=sep)
+
+    # Normalize column names: lowercase, strip whitespace, collapse spaces
+    df.columns = [
+        " ".join(str(col).strip().lower().split()) for col in df.columns
+    ]
+    return df
+
+
+def extract_htc_records(df: pd.DataFrame) -> pd.DataFrame:
+    """Extract clean (thickness, v/a, htc) records from experimental/simulation tables."""
+    # Map common column name variants to canonical names
+    rename_map = {}
+    for col in df.columns:
+        if col in {"thickness", "thick"}:
+            rename_map[col] = "thickness"
+        elif col in {"v/a", "v_a", "va", "volume/area"}:
+            rename_map[col] = "v/a"
+        elif col in {"htc", "htc(theory)", "htc_theory", "htc theory", "simulation", "sim_htc"}:
+            # Prefer explicit htc / htc(theory) if present; keep simulation as fallback
+            if "htc" not in rename_map.values():
+                rename_map[col] = "htc"
+
+    work = df.rename(columns=rename_map).copy()
+
+    # If both htc(theory) and simulation exist, prefer htc(theory) when available
+    if "htc(theory)" in df.columns and "simulation" in df.columns:
+        theory = pd.to_numeric(df["htc(theory)"], errors="coerce")
+        sim = pd.to_numeric(df["simulation"], errors="coerce")
+        work["htc"] = theory.combine_first(sim)
+    elif "htc" in work.columns:
+        work["htc"] = pd.to_numeric(work["htc"], errors="coerce")
+    else:
+        raise ValueError(f"Could not find an HTC target column in columns: {list(df.columns)}")
+
+    for req in ("thickness", "v/a"):
+        if req not in work.columns:
+            raise ValueError(f"Missing required column '{req}' in columns: {list(df.columns)}")
+        work[req] = pd.to_numeric(work[req], errors="coerce")
+
+    # Joint dropna across required columns so rows stay aligned
+    clean = work[["thickness", "v/a", "htc"]].dropna().copy()
+    clean = clean[(clean["thickness"] > 0) & (clean["v/a"] > 0) & (clean["htc"] > 0)]
+    return clean.reset_index(drop=True)
+
+
+def interpolate_dataset(
+    df: pd.DataFrame,
+    n_points: int = 1000,
+    rbf_smoothing: float = 0.5,
+) -> pd.DataFrame:
+    """Generate densified interpolated (thickness, v/a, htc) points inside the convex hull."""
+    if len(df) < 4:
+        raise ValueError("Need at least 4 valid (thickness, v/a, htc) points for 2D interpolation.")
+
+    points = df[["thickness", "v/a"]].to_numpy(dtype=float)
+    values = df["htc"].to_numpy(dtype=float)
+    hull = Delaunay(points)
+
+    # Choose a grid resolution that yields roughly n_points inside the convex hull
+    hull_area_est = max(
+        (points[:, 0].max() - points[:, 0].min()) * (points[:, 1].max() - points[:, 1].min()),
+        1e-9,
+    )
+    # Approximate interior fraction from a quick coarse grid
+    probe_t, probe_va = np.meshgrid(
+        np.linspace(points[:, 0].min(), points[:, 0].max(), 25),
+        np.linspace(points[:, 1].min(), points[:, 1].max(), 25),
+    )
+    probe_pts = np.column_stack([probe_t.ravel(), probe_va.ravel()])
+    interior_frac = max(float(np.mean(hull.find_simplex(probe_pts) >= 0)), 0.05)
+
+    n_per_axis = int(np.clip(np.ceil(np.sqrt(n_points / interior_frac)), 20, 300))
+
+    t_grid, va_grid = np.meshgrid(
+        np.linspace(points[:, 0].min(), points[:, 0].max(), n_per_axis),
+        np.linspace(points[:, 1].min(), points[:, 1].max(), n_per_axis),
+    )
+    grid_pts = np.column_stack([t_grid.ravel(), va_grid.ravel()])
+    valid_pts = grid_pts[hull.find_simplex(grid_pts) >= 0]
+
+    if len(valid_pts) > n_points and n_points > 0:
+        idx = np.round(np.linspace(0, len(valid_pts) - 1, n_points)).astype(int)
+        valid_pts = valid_pts[idx]
+
+    htc_linear = griddata(points, values, valid_pts, method="linear")
+
+    scale = np.where(points.std(axis=0) == 0, 1.0, points.std(axis=0))
+    rbf = RBFInterpolator(
+        points / scale,
+        values,
+        kernel="thin_plate_spline",
+        smoothing=rbf_smoothing,
+    )
+    htc_rbf = rbf(valid_pts / scale)
+
+    out = pd.DataFrame({
+        "thickness": valid_pts[:, 0],
+        "v/a": valid_pts[:, 1],
+        "htc": htc_linear,
+        "htc_rbf_smooth": htc_rbf,
+    }).dropna()
+
+    return out.reset_index(drop=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Import experimental/simulation HTC data, interpolate, and save as CSV."
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        required=True,
+        help="Path to input experimental/simulation file (.csv, .tsv, .txt, .xlsx)",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("interpolated_htc_output.csv"),
+        help="Path for output interpolated CSV file",
+    )
+    parser.add_argument(
+        "--n-points",
+        type=int,
+        default=1000,
+        help="Target number of interpolated points inside the convex hull",
+    )
+    parser.add_argument(
+        "--rbf-smoothing",
+        type=float,
+        default=0.5,
+        help="Smoothing parameter for thin-plate spline RBF interpolation",
+    )
+    args = parser.parse_args()
+
+    raw_df = load_table(args.input)
+    clean_df = extract_htc_records(raw_df)
+    interp_df = interpolate_dataset(
+        clean_df,
+        n_points=args.n_points,
+        rbf_smoothing=args.rbf_smoothing,
+    )
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    interp_df.to_csv(args.output, index=False)
+    print(f"Loaded {len(clean_df)} valid rows from '{args.input}'")
+    print(f"Saved {len(interp_df)} interpolated rows to '{args.output}'")
+
+
+if __name__ == "__main__":
+    main()
